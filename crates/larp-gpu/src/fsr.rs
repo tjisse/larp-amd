@@ -27,6 +27,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header};
@@ -94,6 +97,7 @@ const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR_COLOR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -138,6 +142,8 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    id: u64,
+    max_render: [u32; 2],
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -280,7 +286,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
     }
-    CREATED.fetch_add(1, Relaxed);
+    let id = CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
@@ -291,7 +297,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let runtime = Runtime { context: Mutex::new(context), id, max_render: title.max_render };
+    (Context { runtime: Some(Arc::new(runtime)) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -348,6 +355,132 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Runtime 1.4.1 selects plane zero for typeless depth-stencil SRVs.
+fn neural_texture_shape(shape: [u32; 3], depth_format: Option<DXGI_FORMAT>) -> bool {
+    shape == [1, 1, 1]
+        || (shape == [1, 1, 2]
+            && matches!(
+                depth_format,
+                Some(DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R24G8_TYPELESS)
+            ))
+}
+
+#[test]
+fn neural_accepts_fsr_depth_stencil_without_relaxing_color_or_motion() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    assert!(neural_texture_shape([1, 1, 1], None));
+    assert!(neural_texture_shape([1, 1, 2], Some(DXGI_FORMAT_R32G8X24_TYPELESS)));
+    assert!(neural_texture_shape([1, 1, 2], Some(DXGI_FORMAT_R24G8_TYPELESS)));
+    assert!(!neural_texture_shape([1, 1, 2], None));
+    assert!(!neural_texture_shape([1, 1, 2], Some(DXGI_FORMAT_D32_FLOAT_S8X24_UINT)));
+    assert!(!neural_texture_shape([2, 1, 2], Some(DXGI_FORMAT_R32G8X24_TYPELESS)));
+}
+
+/// Leave the title textures in COMMON for the runtime's legacy barriers, then
+/// restore their enhanced layouts in the list that follows the NR work.
+fn record_neural_pass(
+    list: This,
+    title: &DispatchUpscale,
+    flags: u32,
+    context_id: u64,
+    cfg: crate::neural::Config,
+) -> bool {
+    use crate::{barriers, neural, resource};
+
+    if flags & MV_JITTERED != 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("DLSS 5 NR: skipping FSR input with jittered motion vectors");
+        }
+        return false;
+    }
+
+    let color_index = if cfg.post_upscale { OUTPUT } else { 0 };
+    let named = title.resources.map(|r| r.resource as This);
+    let indices = [color_index, 1, 2, 3];
+    let resources = indices.map(|i| resource::host_copy(named[i]));
+    let usable = |t: &resource::HostTexture, depth: bool| {
+        let shape = t.shape();
+        // Only query the format for the two-plane depth case.
+        let depth_format = (depth && shape == [1, 1, 2]).then(|| unsafe { t.texture.GetDesc().Format });
+        t.rest().is_none() && neural_texture_shape(shape, depth_format)
+    };
+    let copies = [0, 1, 2, 3].map(|i| resources[i].as_ref().filter(|t| usable(t, i == 1)));
+    let [Some(color), Some(depth), Some(motion), exposure] = copies else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let inputs = resources.each_ref().map(|resource| {
+                resource.as_ref().map(|t| {
+                    let desc = unsafe { t.texture.GetDesc() };
+                    (t.shape(), desc.Format.0, t.rest())
+                })
+            });
+            tracing::warn!(
+                ?inputs,
+                "DLSS 5 NR: incompatible FSR inputs (color, depth, motion, exposure; shapes are mips, slices, planes)"
+            );
+        }
+        return false;
+    };
+    if !cfg.post_upscale && resource::host_copy(named[OUTPUT]).is_none() {
+        return false;
+    }
+
+    // Reject overlapping inputs instead of declaring conflicting changes
+    // of layout for the same texture.
+    for (i, copy) in copies.iter().enumerate() {
+        if let Some(copy) = copy
+            && copies[..i].iter().flatten().any(|other| other.texture.as_raw() == copy.texture.as_raw())
+        {
+            return false;
+        }
+    }
+
+    let motion_size = if flags & DISPLAY_RESOLUTION_MV == 0 { title.render } else { title.upscale };
+    let input = neural::InFrameInputs {
+        context_id,
+        upscale_size: title.upscale,
+        color: (color.texture.clone(), 0),
+        size: if cfg.post_upscale { title.upscale } else { title.render },
+        depth: Some((depth.texture.clone(), 0, title.render)),
+        motion: Some((motion.texture.clone(), 0, motion_size)),
+        motion_scale: title.vectors_scale,
+        depth_inverted: flags & DEPTH_INVERTED != 0,
+        exposure: exposure.map(|t| (t.texture.clone(), 0)),
+        pre_exposure: title.pre_exposure,
+        hdr: flags & HDR_COLOR != 0,
+        reset: title.reset != 0,
+    };
+    let Some(hook) = neural::prepare_hook(input, cfg) else {
+        return false;
+    };
+
+    let transitioned = indices.into_iter().zip(copies).filter_map(|(i, copy)| {
+        Some((i, copy?, legacy_state(title.resources[i].state)))
+    });
+    if !crate::list::split_with_queue_hook(list, hook, |prefix| {
+        for (i, copy, from) in transitioned.clone() {
+            if i != OUTPUT {
+                // In particular, populate views of placed textures before
+                // the worker reads them on its command list.
+                crate::dlss::input_resource(prefix, named[i]);
+            }
+            prefix.external_texture_barrier(named[i], copy, i == color_index);
+            // The FSR descriptor gives the texture's whole-resource state.
+            // NR uses a plane-zero SRV for depth, but transitions all planes.
+            barriers::title_transition(prefix, named[i] as usize, u32::MAX, from, 0);
+        }
+    }) {
+        return false;
+    }
+    crate::list::with_state(list, |suffix, _| {
+        for (i, _, to) in transitioned {
+            barriers::title_transition(suffix, named[i] as usize, u32::MAX, 0, to);
+        }
+    });
+    true
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -362,6 +495,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
+    let neural = crate::neural::active_config().map(|mut cfg| {
+        if cfg.post_upscale
+            && let Some(output) = crate::resource::host_copy(title.resources[OUTPUT].resource as This)
+        {
+            // SAFETY: immutable description of the live FSR output.
+            let format = unsafe { output.texture.GetDesc() }.Format;
+            if !crate::neural::supports_output(format) {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(format = format.0, "DLSS 5 NR: FSR output format needs pre-upscale NR; using the scene input");
+                }
+                cfg.post_upscale = false;
+            }
+        }
+        cfg
+    });
+    let pre_nr = neural
+        .filter(|cfg| !cfg.post_upscale)
+        .is_some_and(|cfg| record_neural_pass(title_list, &title, ctx_flags, runtime.id, cfg));
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -381,6 +533,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
+                0 if pre_nr => {
+                    // The prefix already populated any alias of this texture,
+                    // and NR may have enhanced it since.
+                    crate::list::uses(list, named[i], 0x40);
+                    crate::resource::host_resource(named[i])
+                }
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
@@ -438,6 +596,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth: named[1],
                 vectors: named[2],
                 render: title.render,
+                max_render: runtime.max_render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
@@ -452,6 +611,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
+    }
+    if code == ffx::OK
+        && let Some(cfg) = neural.filter(|cfg| cfg.post_upscale)
+    {
+        record_neural_pass(title_list, &title, ctx_flags, runtime.id, cfg);
     }
     code
 }

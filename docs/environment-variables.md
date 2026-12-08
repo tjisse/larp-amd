@@ -33,6 +33,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
 
 ### Display, HDR, Upscaling & Frame Generation
+
+For optional DLSS 5 NR, see [Neural Rendering settings](dlss5-neural-rendering.md#settings).
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |

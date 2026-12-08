@@ -447,6 +447,7 @@ pub(crate) struct Dispatched {
     pub depth: This,
     pub vectors: This,
     pub render: [u32; 2],
+    pub max_render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
     /// As passed to the upscaler, in render pixels.
@@ -474,6 +475,7 @@ struct InputCopies {
 struct Inputs {
     copies: Arc<InputCopies>,
     render: [u32; 2],
+    max_render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
     vectors_scale: [f32; 2],
@@ -624,6 +626,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let inputs = Inputs {
         copies,
         render: d.render,
+        max_render: d.max_render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
@@ -905,9 +908,27 @@ struct Made {
     generator: Generator,
     /// The colour input's width, height and format (the back buffer with AMD's proxy).
     picture: (u32, u32, i32),
+    /// The active size for DLSS, or the provisioned maximum for FSR.
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+}
+
+fn feature_render_size(generator: Generator, render: [u32; 2], max_render: [u32; 2]) -> [u32; 2] {
+    match generator {
+        Generator::Dlss => render,
+        Generator::Fsr => [render[0].max(max_render[0]), render[1].max(max_render[1])],
+    }
+}
+
+#[test]
+fn fsr_feature_size_stays_stable_across_dynamic_resolution() {
+    let maximum = [1920, 1080];
+    for render in [[1280, 720], [1600, 900], maximum] {
+        assert_eq!(feature_render_size(Generator::Fsr, render, maximum), maximum);
+        assert_eq!(feature_render_size(Generator::Dlss, render, maximum), render);
+    }
+    assert_eq!(feature_render_size(Generator::Fsr, [1920, 1200], maximum), [1920, 1200]);
 }
 
 /// A generator's feature: NGX's, or AMD's context.
@@ -1717,7 +1738,7 @@ fn queue_shown(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: feature_render_size(generator, inputs.render, inputs.max_render),
         flags: match generator {
             Generator::Dlss => 0,
             Generator::Fsr => {
@@ -1976,12 +1997,9 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
-/// The times between the pictures frame generation puts on the screen
-/// (generated and the title's own, each where its Present returned), logged
-/// every 5 s while it runs: how evenly they reach the screen, which the
-/// title's own present times do not say. With them, of the title's frames
-/// its own picture shown late (the next one was there) and the generated
-/// pictures let go.
+/// The times between the layer pacer's Present returns (generated and the
+/// title's own), logged every 5 s with the late and dropped counts. AMD's
+/// proxy has its own callbacks and makes its own display presents.
 fn shown_pacing() {
     struct Shown {
         last: Option<Instant>,
@@ -2050,7 +2068,6 @@ fn present_on(swap_chain: &IDXGISwapChain3) {
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
     note_wait(0, started.elapsed());
     PRESENTED.fetch_add(1, Relaxed);
-    shown_pacing();
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2081,6 +2098,7 @@ fn pacer() {
                     drop(presenting);
                     if let Some(chain) = chain {
                         present_on(&chain);
+                        shown_pacing();
                     }
                     drop(showing);
                     held(&PRESENTING)
@@ -2116,7 +2134,8 @@ pub(crate) fn line() {
         let presented = take(&PRESENTED);
         let generated: u64 = GENERATED.iter().map(take).sum();
         let (dropped, late) = (take(&DROPPED), take(&LATE));
-        let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + FAILED.iter().map(take).sum::<u64>();
+        let [no_inputs, no_camera, read_back] = [&NO_INPUTS, &NO_CAMERA, &STEPPED_ASIDE].map(take);
+        let failed = FAILED.iter().map(take).sum::<u64>();
         let waits: [u64; 4] = std::array::from_fn(|i| take(&WAITS_US[i]));
         let stamped: [[u64; 3]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| take(&STAMPED[k][i])));
         if generated_each() == 0 && title == 0 {
@@ -2125,7 +2144,10 @@ pub(crate) fn line() {
         let per_second = |v: u64| v as f64 / seconds;
         let mean_ms = |total: u64, n: u64| if n == 0 { 0.0 } else { total as f64 / n as f64 / 1000.0 };
         tracing::info!(
-            "frame generation {}: per second {:.1} of the title's frames, {:.1} presented by it ({:.1} generated), {:.1} generated let go, {:.1} title frames shown late, {:.1} presented as they are; our Present {:.2} ms mean, {:.1} ms longest; the title's present waited for ours {:.2} ms mean, {:.1} ms longest",
+            "frame generation {}: per second {:.1} title frames, {:.1} layer Present calls, {:.1} scheduled generated frames, \
+             {:.1} generated let go, {:.1} title frames shown late, {:.1} presented as they are (missing inputs {:.1}, \
+             invalid camera {:.1}, read back {:.1}, failed {:.1}); our Present {:.2} ms mean, {:.1} ms longest; \
+             the title's present waited for ours {:.2} ms mean, {:.1} ms longest",
             match (running(), generated_each()) {
                 (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
                 _ => "off".to_owned(),
@@ -2135,7 +2157,11 @@ pub(crate) fn line() {
             per_second(generated),
             per_second(dropped),
             per_second(late),
-            per_second(aside),
+            per_second(no_inputs + no_camera + read_back + failed),
+            per_second(no_inputs),
+            per_second(no_camera),
+            per_second(read_back),
+            per_second(failed),
             mean_ms(waits[0], presented),
             waits[1] as f64 / 1000.0,
             mean_ms(waits[2], title),

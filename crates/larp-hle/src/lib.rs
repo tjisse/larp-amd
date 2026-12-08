@@ -46,6 +46,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
+pub use larp_gpu::{NR_ADAPTER_PROBE_ARG, neural, print_nr_adapters};
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;

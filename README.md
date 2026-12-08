@@ -41,6 +41,8 @@ Every setting says what it does under it. Options that do nothing on your card a
 
 **Frame generation:** Intel XeSS 2x by default, on every card. FSR 2x is one pick away and is then paced by AMD's own swap chain.
 
+**Optional neural rendering:** See the [DLSS 5 Neural Rendering guide](docs/dlss5-neural-rendering.md) for AMD NR setup, runtime settings and GPU selection.
+
 ---
 
 ## Something goes wrong?

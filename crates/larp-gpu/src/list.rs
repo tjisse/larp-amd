@@ -478,6 +478,40 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Cut after the producer and its resource transitions. The hook runs on
+/// the physical queue after this prefix and before the new recording.
+pub(crate) fn split_with_queue_hook(
+    this: This,
+    hook: crate::neural::QueueHook,
+    before: impl FnOnce(&crate::host::HostList),
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: this is one of our title lists. Only its recording thread
+    // calls this, outside with_state; the title cannot submit it until closed.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    let Some(fresh) = fresh_list() else {
+        return false;
+    };
+    before(current);
+    let open = crate::query::hand_over(current);
+    current.after_on_queue(hook);
+    current.close();
+    if let Some(prefix) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: prefix });
+    }
+    if let Some(suffix) = list.host.as_ref() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(suffix);
+        crate::query::take_over(suffix, open);
+    }
+    true
+}
+
 /// The memory value waits have named, as the 8-byte words they read: a
 /// bottom-of-pipe value write into one of them ends its host list
 /// ([`end_at_write`]). The title waits for values in slots it keeps for

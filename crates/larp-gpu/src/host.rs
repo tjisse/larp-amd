@@ -6,6 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -21,6 +22,47 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+
+type QueueHooks = VecDeque<(usize, crate::neural::QueueHook)>;
+
+/// Send one group in order, cutting at hooks that belong to this range.
+/// A hook at the end runs before the caller signals the group's fence.
+fn send_with_hooks<T, Hook>(
+    lists: &[T],
+    offset: usize,
+    hooks: &mut VecDeque<(usize, Hook)>,
+    mut send: impl FnMut(&[T]),
+    mut run_hook: impl FnMut(Hook),
+) {
+    let mut start = 0;
+    while hooks.front().is_some_and(|(at, _)| *at <= offset + lists.len()) {
+        let (at, hook) = hooks.pop_front().unwrap();
+        let at = at - offset;
+        if at != start {
+            send(&lists[start..at]);
+        }
+        run_hook(hook);
+        start = at;
+    }
+    if start < lists.len() {
+        send(&lists[start..]);
+    }
+}
+
+#[test]
+fn command_list_hooks_run_before_consumers_and_group_signals() {
+    let mut hooks = VecDeque::from([(1, "nr1"), (3, "nr2"), (5, "nr3")]);
+    let events = std::cell::RefCell::new(Vec::new());
+    send_with_hooks(&["produce", "consume", "before fence"], 0, &mut hooks,
+        |lists| events.borrow_mut().extend_from_slice(lists), |hook| events.borrow_mut().push(hook));
+    events.borrow_mut().push("signal");
+    send_with_hooks(&["next", "before nr3", "last"], 3, &mut hooks,
+        |lists| events.borrow_mut().extend_from_slice(lists), |hook| events.borrow_mut().push(hook));
+    assert!(hooks.is_empty());
+    assert_eq!(events.into_inner(), [
+        "produce", "nr1", "consume", "before fence", "nr2", "signal", "next", "before nr3", "nr3", "last",
+    ]);
+}
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -2207,6 +2249,9 @@ pub(crate) struct HostList {
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Foreign work runs immediately after the prefix list is submitted.
+    queue_hook_after: Mutex<Option<crate::neural::QueueHook>>,
+    has_queue_hook: std::sync::atomic::AtomicBool,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -2381,11 +2426,12 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    external_barrier: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, external_barrier: false }
     }
 }
 
@@ -4392,7 +4438,9 @@ impl Touch {
         };
         for list in runs {
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                let texture_use = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+                texture_use.write |= n.write;
+                texture_use.bracket |= n.external_barrier;
             }
             {
                 let deferred = list.deferred();
@@ -6570,6 +6618,8 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
+                queue_hook_after: Mutex::default(),
+                has_queue_hook: std::sync::atomic::AtomicBool::new(false),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
@@ -8945,6 +8995,27 @@ impl Host {
         Ok(value)
     }
 
+    /// Execute a range of closed lists, giving each interposed hook the
+    /// same queue. The caller still holds the submission lock.
+    fn send_commands(
+        &self,
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        offset: usize,
+        hooks: &mut QueueHooks,
+    ) {
+        let queue_ref = &self.queues[queue];
+        send_with_hooks(
+            lists, offset, hooks,
+            |commands| {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { queue_ref.ExecuteCommandLists(commands) };
+            },
+            |hook| hook(queue_ref),
+        );
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -8954,14 +9025,10 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        offset: usize,
+        hooks: &mut QueueHooks,
     ) -> windows::core::Result<u64> {
-        // (None where every list of the submission was left out: then only
-        // the signal is sent.)
-        if !lists.is_empty() {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
-        }
+        self.send_commands(queue, lists, offset, hooks);
         #[cfg(feature = "diagnostics")]
         {
             let other = crate::queues::other(queue);
@@ -8989,18 +9056,17 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        hooks: &mut QueueHooks,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            self.send_commands(queue, &lists[start..end], start, hooks);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], start, hooks)?;
         Ok((marks, last))
     }
 
@@ -9541,6 +9607,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        let mut queue_hooks = QueueHooks::new();
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
@@ -9694,6 +9761,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if let Some(hook) = list.take_queue_hook() {
+                    queue_hooks.push_back((lists.len(), hook));
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -9854,7 +9924,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &mut queue_hooks)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -9936,12 +10006,15 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        let mut offset = 0;
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(
+                    &mut submitted, crate::queues::GRAPHICS, group, offset, &mut queue_hooks,
+                ).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -10019,6 +10092,7 @@ impl Host {
                     tracing::debug!("  slow list command, {ms:.1} ms: {op}");
                 }
             }
+            offset += group.len();
             let _ = (i, started);
         }
         let _ = &firsts;
@@ -10538,6 +10612,7 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
+        self.take_queue_hook();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10667,6 +10742,40 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Track the layer's temporary access/layout change while foreign work
+    /// runs between two title list parts.
+    pub(crate) fn external_texture_barrier(
+        &self,
+        resource: crate::object::This,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        written: bool,
+    ) {
+        self.named
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(std::sync::Arc::as_ptr(copy) as usize)
+            .or_insert_with(|| Named::of(copy))
+            .external_barrier = true;
+        if written {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        }
+    }
+
+    /// Run one foreign submission between this list and its successor.
+    pub(crate) fn after_on_queue(&self, hook: crate::neural::QueueHook) {
+        *self.queue_hook_after.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        self.has_queue_hook.store(true, Ordering::Release);
+    }
+
+    fn take_queue_hook(&self) -> Option<crate::neural::QueueHook> {
+        if !self.has_queue_hook.load(Ordering::Acquire) {
+            return None;
+        }
+        let hook = self.queue_hook_after.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.has_queue_hook.store(false, Ordering::Release);
+        hook
     }
 
     /// The list is submitted, in the title's order: its textures are in

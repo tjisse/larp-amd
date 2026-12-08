@@ -36,7 +36,8 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
@@ -382,7 +383,12 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     let mut handle: ffx::Context = context;
     // SAFETY: the runtime's description and a live context of ours (the
     // swap chain is told to stop calling before it is destroyed).
-    unsafe { (api.dispatch)(&mut handle, params) }
+    let result = unsafe { (api.dispatch)(&mut handle, params) };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if result != OK && !SAID.swap(true, Relaxed) {
+        tracing::warn!(result, "FSR frame generation: AMD's generation callback failed (said once)");
+    }
+    result
 }
 
 /// The title's UI planes and the layer's panels for one pair of presents.
@@ -421,7 +427,10 @@ pub(crate) fn finish_interface(panels: Option<&crate::overlay::PreparedPanels>) 
         .as_ref()
         .is_some_and(|ui| !ui.planes.is_empty() || ui.panels.as_ref() != panels);
     if in_use {
-        wait_for_presents()?;
+        let started = Instant::now();
+        let result = wait_for_presents();
+        record_proxy(ProxyEvent::InterfaceWait(started.elapsed()));
+        result?;
         set_interface(None);
     }
     Ok(())
@@ -494,23 +503,58 @@ fn views(host: &crate::host::Host) -> Option<&'static Views> {
         .as_ref()
 }
 
-/// Every picture AMD's swap chain shows, real and generated alike (its present callback):
-/// a line every 5 s with how many a second, the one count of the generated pictures there
-/// is under it (the layer presents only the title's own).
-fn count_shown() {
-    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
-    let now = std::time::Instant::now();
+enum ProxyEvent {
+    Callback { generated: bool },
+    InterfaceWait(Duration),
+}
+
+static PROXY_GENERATED_CALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Generated pictures whose composition the AMD proxy asked us to record.
+pub(crate) fn proxy_generated_callback_count() -> u64 {
+    PROXY_GENERATED_CALLBACKS.load(Relaxed)
+}
+
+#[derive(Default)]
+struct ProxyStats {
+    title: u32,
+    generated: u32,
+    interface_waits: u32,
+    interface_total: Duration,
+    interface_longest: Duration,
+}
+
+/// Distinguishes work recorded for AMD's swap chain from actual display presents.
+fn record_proxy(event: ProxyEvent) {
+    static SINCE: Mutex<Option<(Instant, ProxyStats)>> = Mutex::new(None);
     let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, n) = held.get_or_insert((now, 0));
-    *n += 1;
-    let seconds = now.duration_since(*start).as_secs_f64();
-    if seconds >= 5.0 {
-        tracing::info!(
-            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
-            f64::from(*n) / seconds
-        );
-        *held = Some((now, 0));
+    let now = Instant::now();
+    let (start, stats) = held.get_or_insert_with(|| (now, ProxyStats::default()));
+    match event {
+        ProxyEvent::Callback { generated: true } => stats.generated += 1,
+        ProxyEvent::Callback { generated: false } => stats.title += 1,
+        ProxyEvent::InterfaceWait(took) => {
+            stats.interface_waits += 1;
+            stats.interface_total += took;
+            stats.interface_longest = stats.interface_longest.max(took);
+        }
     }
+    let seconds = now.duration_since(*start).as_secs_f64();
+    if seconds < 5.0 {
+        return;
+    }
+    let stats = std::mem::take(stats);
+    *start = now;
+    drop(held);
+    tracing::info!(
+        "FSR frame generation: AMD swap-chain callbacks per second: {:.1} title, {:.1} generated; \
+         HUD waited for previous presents {} times, {:.2} ms mean, {:.2} ms longest",
+        f64::from(stats.title) / seconds,
+        f64::from(stats.generated) / seconds,
+        stats.interface_waits,
+        stats.interface_total.as_secs_f64() * 1000.0 / f64::from(stats.interface_waits.max(1)),
+        stats.interface_longest.as_secs_f64() * 1000.0,
+    );
 }
 
 /// AMD's swap chain calls this for every picture it shows, real or
@@ -519,7 +563,6 @@ fn count_shown() {
 /// swap chain copies the picture as it is.
 unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
-    count_shown();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
     // SAFETY: the runtime's description, live through the call.
     let p = unsafe { &*params };
@@ -570,6 +613,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    if p.generated {
+        PROXY_GENERATED_CALLBACKS.fetch_add(1, Relaxed);
+    }
+    record_proxy(ProxyEvent::Callback { generated: p.generated });
     OK
 }
 

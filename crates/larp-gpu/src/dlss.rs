@@ -1434,6 +1434,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth: title_depth,
                     vectors: title_vectors,
                     render,
+                    max_render: ctx.max_render,
                     upscale,
                     vectors_scale: scale,
                     jitter,

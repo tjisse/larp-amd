@@ -127,6 +127,52 @@ mod sampler {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum PresentCount {
+        Host(u64),
+        AmdProxy { host: u64, generated: u64 },
+    }
+
+    impl PresentCount {
+        fn since(self, earlier: Self) -> Option<u64> {
+            match (self, earlier) {
+                (Self::Host(now), Self::Host(before)) => now.checked_sub(before),
+                (
+                    Self::AmdProxy {
+                        host: now_host,
+                        generated: now_generated,
+                    },
+                    Self::AmdProxy {
+                        host: before_host,
+                        generated: before_generated,
+                    },
+                ) => now_host
+                    .checked_sub(before_host)?
+                    .checked_add(now_generated.checked_sub(before_generated)?),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn amd_proxy_counts_host_and_generated_presents_without_mixing_sources() {
+        assert_eq!(
+            PresentCount::AmdProxy { host: 130, generated: 14 }
+                .since(PresentCount::AmdProxy { host: 100, generated: 0 }),
+            Some(44)
+        );
+        assert_eq!(
+            PresentCount::AmdProxy { host: 130, generated: 0 }
+                .since(PresentCount::AmdProxy { host: 100, generated: 0 }),
+            Some(30)
+        );
+        assert_eq!(PresentCount::Host(130).since(PresentCount::Host(100)), Some(30));
+        assert_eq!(
+            PresentCount::AmdProxy { host: 130, generated: 14 }.since(PresentCount::Host(130)),
+            None
+        );
+    }
+
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
@@ -140,7 +186,7 @@ mod sampler {
         minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        presents: VecDeque<(Instant, PresentCount)>,
         /// The host's builds of the title's ray-tracing structures, and
         /// the dispatches of the layer's upscaler.
         rt: Seen,
@@ -196,7 +242,19 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        let amd_proxy = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+        let count = if amd_proxy {
+            PresentCount::AmdProxy {
+                host: PRESENTS.load(Ordering::Relaxed),
+                generated: crate::fsrfg::proxy_generated_callback_count(),
+            }
+        } else {
+            PresentCount::Host(PRESENTS.load(Ordering::Relaxed))
+        };
+        if s.presents.back().is_some_and(|&(_, earlier)| count.since(earlier).is_none()) {
+            s.presents.clear();
+        }
+        s.presents.push_back((now, count));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -489,22 +547,19 @@ mod sampler {
     impl Sampler {
         fn panel(&mut self, now: Instant) -> Panel {
             // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
+            // frame time; in brackets, the frame generation output rate.
+            // For AMD's swap chain this combines host Presents and generated callbacks.
             let each = crate::dlssfg::generated_each();
             // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
-                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // Under AMD's swap chain only the title's own pictures
-                    // are presented by the layer; the swap chain shows the
-                    // generated ones besides (`crate::fsrfg::proxy`).
-                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None if amd => rate * f64::from(each + 1),
-                        None => rate,
+                    let multiplier = match c1 {
+                        PresentCount::Host(_) => xess.unwrap_or(1),
+                        PresentCount::AmdProxy { .. } => 1,
+                    };
+                    c1.since(c0).map(|pictures| {
+                        pictures as f64 * f64::from(multiplier) / t1.duration_since(t0).as_secs_f64()
                     })
                 }
                 _ => None,

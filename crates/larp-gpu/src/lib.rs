@@ -50,6 +50,11 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+mod dlss5_runtime;
+pub mod neural;
+mod neural_adapter;
+#[doc(hidden)]
+pub use neural_adapter::{PROBE_ARG as NR_ADAPTER_PROBE_ARG, print_devices as print_nr_adapters};
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
